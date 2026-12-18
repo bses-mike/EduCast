@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>EduCast 無線教學投影平台</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts: Inter & Noto Sans TC -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet">
+    <!-- PeerJS CDN (用於跨網路 WebRTC P2P 連線) -->
+    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+    <!-- QRCode.js CDN (用於前端即時產生 QR Code) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body {
+            font-family: 'Inter', 'Noto Sans TC', sans-serif;
+            background-color: #090d16;
+            color: #f8fafc;
+            overflow-x: hidden;
+        }
+        /* 微妙的背景網格與光暈 */
+        .bg-grid {
+            background-image: linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+                              linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+            background-size: 40px 40px;
+        }
+        /* 畫筆游標與觸控優化 */
+        #annotationCanvas {
+            touch-action: none;
+        }
+        /* 脈衝呼吸燈動畫 */
+        @keyframes pulse-ring {
+            0% { transform: scale(0.8); opacity: 0.8; }
+            100% { transform: scale(2.2); opacity: 0; }
+        }
+        .status-dot::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            border-radius: 9999px;
+            background-color: inherit;
+            animation: pulse-ring 2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+        }
+        /* 雷射筆紅點發光效果 */
+        .laser-dot {
+            position: fixed;
+            width: 14px;
+            height: 14px;
+            background: #ff2a2a;
+            border-radius: 50%;
+            pointer-events: none;
+            transform: translate(-50%, -50%);
+            box-shadow: 0 0 12px 4px rgba(255, 42, 42, 0.85), 0 0 24px 8px rgba(255, 42, 42, 0.4);
+            z-index: 60;
+            display: none;
+        }
+        /* 隱藏捲軸 */
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #0f172a;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #334155;
+            border-radius: 3px;
+        }
+    </style>
+</head>
+<body class="bg-grid min-h-screen flex flex-col justify-between selection:bg-sky-500 selection:text-white">
+
+    <!-- 頂部導覽列 -->
+    <header id="mainHeader" class="w-full px-4 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/80 bg-slate-950/60 backdrop-blur-md z-30">
+        <div class="flex items-center gap-3">
+            <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-400 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/20">
+                <i data-lucide="cast" class="w-6 h-6 text-white"></i>
+            </div>
+            <div>
+                <h1 class="text-lg sm:text-xl font-bold tracking-tight text-white flex items-center gap-2">
+                    EduCast
+                    <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-400 border border-sky-500/30">無線教學投影</span>
+                </h1>
+                <p class="text-xs text-slate-400 hidden sm:block">免安裝軟體 · 跨網路即時投放</p>
+            </div>
+        </div>
+
+        <!-- 角色切換按鈕 -->
+        <div class="flex items-center bg-slate-900 p-1 rounded-xl border border-slate-800">
+            <button id="btnModeReceiver" onclick="switchRole('receiver')" class="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition-all bg-sky-600 text-white shadow-sm">
+                <i data-lucide="monitor" class="w-4 h-4"></i>
+                <span>我是大螢幕 (接收端)</span>
+            </button>
+            <button id="btnModeSender" onclick="switchRole('sender')" class="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition-all text-slate-400 hover:text-white">
+                <i data-lucide="tablet-smartphone" class="w-4 h-4"></i>
+                <span>我是老師 (發送端)</span>
+            </button>
+        </div>
+    </header>
+
+    <!-- 主要內容區 -->
+    <main class="flex-1 flex items-center justify-center p-4 sm:p-8 relative">
+
+        <!-- 1. 接收端待機畫面 (Receiver Standby View) -->
+        <section id="receiverStandbyView" class="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            <!-- 左側：房間代碼與操作步驟 -->
+            <div class="lg:col-span-7 flex flex-col gap-6">
+                <!-- 連線狀態徽章 -->
+                <div class="inline-flex items-center gap-2.5 self-start px-3.5 py-1.5 rounded-full bg-slate-900/90 border border-slate-700/80 text-sm">
+                    <span id="receiverStatusDot" class="relative w-2.5 h-2.5 rounded-full bg-amber-400 status-dot"></span>
+                    <span id="receiverStatusText" class="text-slate-300 font-medium">正在建立投影頻道...</span>
+                </div>
+
+                <div>
+                    <h2 class="text-3xl sm:text-5xl font-extrabold text-white tracking-tight leading-tight">
+                        準備好接收<span class="text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-indigo-400">無線投影</span>
+                    </h2>
+                    <p class="mt-3 text-slate-400 text-base sm:text-lg">
+                        只要有網路，老師即可從電腦或載具將畫面直接投放至此電子白板。
+                    </p>
+                </div>
+
+                <!-- 6 位數投影代碼卡片 -->
+                <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-2xl backdrop-blur-sm">
+                    <div class="flex items-center justify-between mb-2">
+                        <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">投影房間代碼 (Room Code)</span>
+                        <button onclick="regenerateRoomCode()" class="text-xs text-slate-400 hover:text-sky-400 flex items-center gap-1 transition-colors" title="重新產生代碼">
+                            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> 更換代碼
+                        </button>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-4">
+                        <div id="displayRoomCode" class="text-4xl sm:text-6xl font-black tracking-[0.18em] text-sky-400 font-mono select-all">
+                            --- ---
+                        </div>
+                        <button onclick="copyRoomCode()" class="flex items-center gap-2 px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white text-sm font-medium transition-all active:scale-95">
+                            <i data-lucide="copy" class="w-4 h-4"></i>
+                            <span id="copyBtnText">複製代碼</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 步驟說明 -->
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div class="bg-slate-900/50 border border-slate-800/80 rounded-xl p-4">
+                        <div class="w-7 h-7 rounded-lg bg-sky-500/20 text-sky-400 font-bold flex items-center justify-center text-sm mb-2">1</div>
+                        <p class="text-sm font-semibold text-slate-200">開啟網頁</p>
+                        <p class="text-xs text-slate-400 mt-1">老師在裝置開啟本網站並點選「我是老師」。</p>
+                    </div>
+                    <div class="bg-slate-900/50 border border-slate-800/80 rounded-xl p-4">
+                        <div class="w-7 h-7 rounded-lg bg-indigo-500/20 text-indigo-400 font-bold flex items-center justify-center text-sm mb-2">2</div>
+                        <p class="text-sm font-semibold text-slate-200">輸入或掃碼</p>
+                        <p class="text-xs text-slate-400 mt-1">輸入左側 6 位數代碼，或直接掃描右側 QR Code。</p>
+                    </div>
+                    <div class="bg-slate-900/50 border border-slate-800/80 rounded-xl p-4">
+                        <div class="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center text-sm mb-2">3</div>
+                        <p class="text-sm font-semibold text-slate-200">開始投放</p>
+                        <p class="text-xs text-slate-400 mt-1">選擇要分享的螢幕、視窗或分頁畫面即可投影。</p>
+                    </div>
+                </div>
+
+                <!-- 單機體驗按鈕 -->
+                <div class="pt-1 flex flex-wrap items-center gap-3">
+                    <button onclick="startLocalPreviewMode()" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-500 hover:to-sky-500 text-white text-sm font-semibold shadow-lg shadow-sky-600/20 transition-all active:scale-95">
+                        <i data-lucide="play-circle" class="w-4 h-4"></i>
+                        單機體驗 / 測試投影與畫筆
+                    </button>
+                    <span class="text-xs text-slate-500">只有一台電腦也能立即測試完整投放與標註功能</span>
+                </div>
+            </div>
+
+            <!-- 右側：QR Code 卡片 -->
+            <div class="lg:col-span-5 flex flex-col items-center">
+                <div class="w-full max-w-sm bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 flex flex-col items-center text-center shadow-2xl relative overflow-hidden">
+                    <div class="absolute top-0 inset-x-0 h-1 bg-gradient-to-r from-sky-500 via-indigo-500 to-emerald-500"></div>
+                    <p class="text-sm font-semibold text-slate-200 mb-4 flex items-center gap-2">
+                        <i data-lucide="qr-code" class="w-4 h-4 text-sky-400"></i>
+                        掃描 QR Code 快速連線
+                    </p>
+                    <!-- QR Code 容器 -->
+                    <div class="bg-white p-4 rounded-2xl shadow-inner mb-5">
+                        <div id="qrcodeContainer" class="w-[196px] h-[196px] flex items-center justify-center"></div>
+                    </div>
+                    <p class="text-xs text-slate-400 leading-relaxed mb-4">
+                        掃描後將自動帶入房間代碼並進入「發送端」模式
+                    </p>
+                    <button onclick="copyShareLink()" class="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center justify-center gap-2 transition-colors">
+                        <i data-lucide="link" class="w-3.5 h-3.5"></i>
+                        <span id="copyLinkText">複製老師端專屬連結</span>
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <!-- 2. 發送端畫面 (Sender View - 老師載具) -->
+        <section id="senderView" class="hidden w-full max-w-lg">
+            <div class="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl backdrop-blur-sm">
+                <div class="flex items-center gap-3 mb-6">
+                    <div class="w-12 h-12 rounded-2xl bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+                        <i data-lucide="screen-share" class="w-6 h-6"></i>
+                    </div>
+                    <div>
+                        <h2 class="text-xl font-bold text-white">老師發送端</h2>
+                        <p class="text-xs text-slate-400">輸入教室大螢幕上的 6 位數代碼</p>
+                    </div>
+                </div>
+
+                <!-- 行動裝置提示 (動態偵測) -->
+                <div id="mobileSupportWarning" class="hidden mb-5 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs leading-relaxed flex gap-2.5">
+                    <i data-lucide="alert-triangle" class="w-4 h-4 shrink-0 mt-0.5"></i>
+                    <div>
+                        <strong class="font-semibold">裝置瀏覽器提醒：</strong> 偵測到您可能使用 iOS/Android 行動裝置。部分手機瀏覽器不支援網頁端螢幕分享（<code class="bg-amber-950/60 px-1 rounded">getDisplayMedia</code>），建議使用 <strong>電腦（Chrome / Edge / Safari）</strong> 進行投放，或使用系統內建的無線投影功能。
+                    </div>
+                </div>
+
+                <!-- 輸入代碼表單 -->
+                <div class="space-y-5">
+                    <div>
+                        <label for="inputRoomCode" class="block text-sm font-medium text-slate-300 mb-2">投影房間代碼 (6 位數字)</label>
+                        <input id="inputRoomCode" type="tel" maxlength="6" placeholder="例如：482910"
+                            class="w-full px-4 py-4 rounded-2xl bg-slate-950 border border-slate-700 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/30 text-center text-3xl font-black tracking-[0.25em] text-white font-mono outline-none transition-all placeholder:text-slate-700 placeholder:text-xl placeholder:tracking-normal">
+                    </div>
+
+                    <!-- 連線狀態提示 -->
+                    <div id="senderStatusBox" class="hidden p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 text-sm flex items-center gap-3">
+                        <span id="senderStatusSpinner" class="w-4 h-4 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0"></span>
+                        <span id="senderStatusMsg" class="text-slate-300">準備連線中...</span>
+                    </div>
+
+                    <!-- 主要按鈕 -->
+                    <button id="btnStartShare" onclick="startSenderCasting()" class="w-full py-4 px-6 rounded-2xl bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-bold text-base shadow-lg shadow-sky-600/25 flex items-center justify-center gap-2 transition-all active:scale-[0.98]">
+                        <i data-lucide="cast" class="w-5 h-5"></i>
+                        <span>開始分享螢幕</span>
+                    </button>
+
+                    <!-- 停止分享按鈕 (投影中顯示) -->
+                    <button id="btnStopShare" onclick="stopSenderCasting()" class="hidden w-full py-4 px-6 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-base shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2 transition-all active:scale-[0.98]">
+                        <i data-lucide="stop-circle" class="w-5 h-5"></i>
+                        <span>停止投影</span>
+                    </button>
+
+                    <div class="relative flex py-2 items-center">
+                        <div class="flex-grow border-t border-slate-800"></div>
+                        <span class="flex-shrink mx-3 text-xs text-slate-500">或</span>
+                        <div class="flex-grow border-t border-slate-800"></div>
+                    </div>
+
+                    <button onclick="startLocalPreviewMode()" class="w-full py-3 px-4 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-200 text-sm font-medium flex items-center justify-center gap-2 transition-colors">
+                        <i data-lucide="monitor-play" class="w-4 h-4 text-sky-400"></i>
+                        <span>本地模擬預覽模式（單機測試）</span>
+                    </button>
+                </div>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- 3. 全螢幕投影與畫筆標註覆蓋層 (Projection Active View) -->
+    <div id="projectionOverlay" class="hidden fixed inset-0 bg-black z-50 flex items-center justify-center overflow-hidden">
+        <!-- 視訊串流播放器 -->
+        <video id="remoteVideo" autoplay playsinline muted class="w-full h-full object-contain"></video>
+        <!-- 凍結畫面用的靜態截圖畫布 -->
+        <canvas id="freezeCanvas" class="hidden absolute inset-0 w-full h-full object-contain pointer-events-none"></canvas>
+        <!-- 畫筆標註層 Canvas -->
+        <canvas id="annotationCanvas" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
+        <!-- 雷射筆紅點 -->
+        <div id="laserPointer" class="laser-dot"></div>
+
+        <!-- 左上角狀態標籤 (凍結/連線資訊) -->
+        <div class="absolute top-4 left-4 flex items-center gap-2 z-50 pointer-events-none">
+            <div class="px-3 py-1.5 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/10 text-xs font-medium text-white flex items-center gap-2 shadow-lg">
+                <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                <span id="activeRoomLabel">投影中</span>
+            </div>
+            <div id="freezeBadge" class="hidden px-3 py-1.5 rounded-full bg-amber-500/90 text-slate-950 text-xs font-bold flex items-center gap-1.5 shadow-lg">
+                <i data-lucide="pause" class="w-3.5 h-3.5"></i>
+                畫面已凍結
+            </div>
+        </div>
+
+        <!-- 底部懸浮控制列 (教學工具列) -->
+        <div class="absolute bottom-5 left-1/2 -translate-x-1/2 z-50 flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 p-2 rounded-2xl bg-slate-900/85 backdrop-blur-xl border border-white/15 shadow-2xl max-w-[95vw]">
+            
+            <!-- 游標 / 檢視模式 -->
+            <button onclick="setTool('none')" id="toolBtn-none" class="tool-btn p-2.5 rounded-xl bg-sky-600 text-white transition-all" title="檢視模式 (關閉畫筆)">
+                <i data-lucide="mouse-pointer-2" class="w-5 h-5"></i>
+            </button>
+            <!-- 雷射筆 -->
+            <button onclick="setTool('laser')" id="toolBtn-laser" class="tool-btn p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 hover:text-white transition-all" title="雷射筆">
+                <i data-lucide="crosshair" class="w-5 h-5 text-rose-400"></i>
+            </button>
+
+            <div class="w-px h-6 bg-slate-700 mx-0.5"></div>
+
+            <!-- 紅筆 -->
+            <button onclick="setTool('pen', '#ef4444')" id="toolBtn-red" class="tool-btn p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 transition-all" title="紅筆標註">
+                <span class="block w-5 h-5 rounded-full bg-red-500 border-2 border-white/80"></span>
+            </button>
+            <!-- 藍筆 -->
+            <button onclick="setTool('pen', '#3b82f6')" id="toolBtn-blue" class="tool-btn p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 transition-all" title="藍筆標註">
+                <span class="block w-5 h-5 rounded-full bg-blue-500 border-2 border-white/80"></span>
+            </button>
+            <!-- 黃色螢光筆 -->
+            <button onclick="setTool('pen', '#facc15')" id="toolBtn-yellow" class="tool-btn p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 transition-all" title="黃色畫筆">
+                <span class="block w-5 h-5 rounded-full bg-yellow-400 border-2 border-white/80"></span>
+            </button>
+            <!-- 橡皮擦 -->
+            <button onclick="setTool('eraser')" id="toolBtn-eraser" class="tool-btn p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 hover:text-white transition-all" title="橡皮擦">
+                <i data-lucide="eraser" class="w-5 h-5"></i>
+            </button>
+            <!-- 清除全部標註 -->
+            <button onclick="clearAnnotations()" class="p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 hover:text-rose-400 transition-all" title="清除全部標註">
+                <i data-lucide="trash-2" class="w-5 h-5"></i>
+            </button>
+
+            <div class="w-px h-6 bg-slate-700 mx-0.5"></div>
+
+            <!-- 畫面凍結 -->
+            <button onclick="toggleFreezeFrame()" id="btnFreeze" class="p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 hover:text-amber-400 transition-all" title="畫面暫停 / 凍結">
+                <i data-lucide="pause-circle" class="w-5 h-5"></i>
+            </button>
+            <!-- 全螢幕切換 -->
+            <button onclick="toggleFullscreen()" class="p-2.5 rounded-xl text-slate-300 hover:bg-slate-800 hover:text-white transition-all" title="全螢幕切換">
+                <i data-lucide="maximize" class="w-5 h-5"></i>
+            </button>
+            <!-- 中斷連線 -->
+            <button onclick="disconnectProjection()" class="px-3 py-2.5 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-all ml-1" title="結束投影並回到待機畫面">
+                <i data-lucide="x-circle" class="w-4 h-4"></i>
+                <span class="hidden sm:inline">結束投影</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- 全域訊息提示 Toast (取代 alert) -->
+    <div id="toastContainer" class="fixed top-20 right-4 z-[100] flex flex-col gap-2 pointer-events-none"></div>
+
+    <!-- 頁尾 -->
+    <footer class="w-full py-3 px-6 text-center text-xs text-slate-600 border-t border-slate-900">
+        EduCast 無線教學投影平台 · 採用 WebRTC P2P 點對點加密傳輸，畫面不經過第三方儲存
+    </footer>
+
+    <script>
+        // 初始化 Lucide Icons
+        lucide.createIcons();
+
+        // === 全域狀態變數 ===
+        const PEER_PREFIX = 'educast-tw-room-';
+        let currentRole = 'receiver'; // 'receiver' | 'sender'
+        let roomCode = '';
+        let peer = null;
+        let currentCall = null;
+        let localStream = null;
+        let isFrozen = false;
+
+        // 畫筆狀態
+        let activeTool = 'none'; // 'none' | 'laser' | 'pen' | 'eraser'
+        let penColor = '#ef4444';
+        let isDrawing = false;
+        let lastX = 0;
+        let lastY = 0;
+
+        // DOM 元素參照
+        const remoteVideo = document.getElementById('remoteVideo');
+        const freezeCanvas = document.getElementById('freezeCanvas');
+        const annotationCanvas = document.getElementById('annotationCanvas');
+        const actx = annotationCanvas.getContext('2d');
+        const laserPointer = document.getElementById('laserPointer');
+
+        // === 1. 工具函式：Toast 通知 ===
+        function showToast(message, type = 'info') {
+            const container = document.getElementById('toastContainer');
+            const toast = document.createElement('div');
+            const colors = {
+                info: 'bg-slate-800 border-slate-700 text-slate-100',
+                success: 'bg-emerald-900/90 border-emerald-600/50 text-emerald-100',
+                error: 'bg-rose-900/90 border-rose-600/50 text-rose-100',
+                warning: 'bg-amber-900/90 border-amber-600/50 text-amber-100'
+            };
+            toast.className = `px-4 py-3 rounded-xl border backdrop-blur-md shadow-xl text-sm font-medium transition-all duration-300 translate-x-4 opacity-0 pointer-events-auto max-w-xs ${colors[type] || colors.info}`;
+            toast.textContent = message;
+            container.appendChild(toast);
+            requestAnimationFrame(() => {
+                toast.classList.remove('translate-x-4', 'opacity-0');
+            });
+            setTimeout(() => {
+                toast.classList.add('translate-x-4', 'opacity-0');
+                setTimeout(() => toast.remove(), 300);
+            }, 3500);
+        }
+
+        // === 2. 產生 6 位數房間代碼與 QR Code ===
+        function generateSixDigitCode() {
+            return Math.floor(100000 + Math.random() * 900000).toString();
+        }
+
+        function formatRoomCode(code) {
+            return `${code.slice(0, 3)} ${code.slice(3, 6)}`;
+        }
+
+        function getSenderUrl(code) {
+            const baseUrl = window.location.href.split('?')[0];
+            return `${baseUrl}?room=${code}`;
+        }
+
+        function renderQRCode(code) {
+            const container = document.getElementById('qrcodeContainer');
+            container.innerHTML = '';
+            try {
+                new QRCode(container, {
+                    text: getSenderUrl(code),
+                    width: 196,
+                    height: 196,
+                    colorDark: "#0f172a",
+                    colorLight: "#ffffff",
+                    correctLevel: QRCode.CorrectLevel.M
+                });
+            } catch (e) {
+                console.error('QR Code 產生失敗:', e);
+                container.innerHTML = `<span class="text-xs text-slate-500">無法產生 QR Code</span>`;
+            }
+        }
+
+        // === 3. 角色切換邏輯 ===
+        function switchRole(role) {
+            currentRole = role;
+            const btnReceiver = document.getElementById('btnModeReceiver');
+            const btnSender = document.getElementById('btnModeSender');
+            const receiverView = document.getElementById('receiverStandbyView');
+            const senderView = document.getElementById('senderView');
+
+            if (role === 'receiver') {
+                btnReceiver.className = 'flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition-all bg-sky-600 text-white shadow-sm';
+                btnSender.className = 'flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition-all text-slate-400 hover:text-white';
+                receiverView.classList.remove('hidden');
+                senderView.classList.add('hidden');
+                initReceiverPeer();
+            } else {
+                btnSender.className = 'flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition-all bg-indigo-600 text-white shadow-sm';
+                btnReceiver.className = 'flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition-all text-slate-400 hover:text-white';
+                receiverView.classList.add('hidden');
+                senderView.classList.remove('hidden');
+                checkMobileDisplayMediaSupport();
+                if (peer) {
+                    peer.destroy();
+                    peer = null;
+                }
+            }
+        }
+
+        // 偵測瀏覽器是否支援 getDisplayMedia
+        function checkMobileDisplayMediaSupport() {
+            const warningEl = document.getElementById('mobileSupportWarning');
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+                warningEl.classList.remove('hidden');
+            } else {
+                warningEl.classList.add('hidden');
+            }
+        }
+
+        // === 4. 接收端 (大螢幕) PeerJS 初始化 ===
+        function updateReceiverStatus(text, colorClass) {
+            document.getElementById('receiverStatusText').textContent = text;
+            const dot = document.getElementById('receiverStatusDot');
+            dot.className = `relative w-2.5 h-2.5 rounded-full ${colorClass} status-dot`;
+        }
+
+        function initReceiverPeer() {
+            if (!roomCode) {
+                roomCode = generateSixDigitCode();
+            }
+            document.getElementById('displayRoomCode').textContent = formatRoomCode(roomCode);
+            renderQRCode(roomCode);
+
+            if (peer) {
+                peer.destroy();
+            }
+
+            updateReceiverStatus('正在連線至雲端信令伺服器...', 'bg-amber-400');
+
+            try {
+                peer = new Peer(PEER_PREFIX + roomCode, {
+                    debug: 1
+                });
+
+                peer.on('open', (id) => {
+                    updateReceiverStatus('等待老師連線中...', 'bg-emerald-400');
+                });
+
+                peer.on('call', (call) => {
+                    currentCall = call;
+                    updateReceiverStatus('老師已連線，正在接收畫面...', 'bg-sky-400');
+                    // 接收端不回傳影像，直接 answer
+                    call.answer();
+
+                    call.on('stream', (remoteStream) => {
+                        showProjectionOverlay(remoteStream, `房間 ${formatRoomCode(roomCode)} · 即時投影中`);
+                        showToast('老師已成功投放畫面！', 'success');
+                    });
+
+                    call.on('close', () => {
+                        showToast('老師已結束投影', 'info');
+                        disconnectProjection();
+                    });
+
+                    call.on('error', (err) => {
+                        console.error('通話錯誤:', err);
+                        showToast('接收畫面發生錯誤', 'error');
+                    });
+                });
+
+                peer.on('error', (err) => {
+                    console.error('Peer 錯誤:', err);
+                    if (err.type === 'unavailable-id') {
+                        updateReceiverStatus('代碼已被使用，正在重新產生...', 'bg-amber-400');
+                        roomCode = generateSixDigitCode();
+                        setTimeout(initReceiverPeer, 500);
+                    } else {
+                        updateReceiverStatus('連線異常，可點選「更換代碼」重試', 'bg-rose-500');
+                    }
+                });
+            } catch (e) {
+                updateReceiverStatus('PeerJS 載入失敗，請檢查網路', 'bg-rose-500');
+            }
+        }
+
+        function regenerateRoomCode() {
+            roomCode = generateSixDigitCode();
+            initReceiverPeer();
+            showToast('已產生新的投影代碼', 'info');
+        }
+
+        function copyRoomCode() {
+            copyTextToClipboard(roomCode, '已複製 6 位數投影代碼');
+            const btnText = document.getElementById('copyBtnText');
+            btnText.textContent = '已複製！';
+            setTimeout(() => btnText.textContent = '複製代碼', 2000);
+        }
+
+        function copyShareLink() {
+            copyTextToClipboard(getSenderUrl(roomCode), '已複製老師端專屬連結');
+            const btnText = document.getElementById('copyLinkText');
+            btnText.textContent = '已複製連結！';
+            setTimeout(() => btnText.textContent = '複製老師端專屬連結', 2000);
+        }
+
+        // 相容 iFrame 環境的複製文字函式
+        function copyTextToClipboard(text, successMsg) {
+            const tempInput = document.createElement('textarea');
+            tempInput.value = text;
+            tempInput.style.position = 'fixed';
+            tempInput.style.opacity = '0';
+            document.body.appendChild(tempInput);
+            tempInput.select();
+            try {
+                document.execCommand('copy');
+                showToast(successMsg, 'success');
+            } catch (err) {
+                showToast('複製失敗，請手動選取', 'error');
+            }
+            document.body.removeChild(tempInput);
+        }
+
+        // === 5. 發送端 (老師載具) 邏輯 ===
+        function setSenderStatus(msg, showSpinner = true) {
+            const box = document.getElementById('senderStatusBox');
+            const spinner = document.getElementById('senderStatusSpinner');
+            const msgEl = document.getElementById('senderStatusMsg');
+            box.classList.remove('hidden');
+            spinner.style.display = showSpinner ? 'block' : 'none';
+            msgEl.textContent = msg;
+        }
+
+        async function startSenderCasting() {
+            const targetCode = document.getElementById('inputRoomCode').value.trim().replace(/\s+/g, '');
+            if (!/^\d{6}$/.test(targetCode)) {
+                showToast('請輸入正確的 6 位數字投影代碼', 'warning');
+                document.getElementById('inputRoomCode').focus();
+                return;
+            }
+
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+                showToast('您的瀏覽器不支援螢幕分享，請改用電腦版 Chrome / Edge / Safari', 'error');
+                return;
+            }
+
+            try {
+                setSenderStatus('請在跳出的視窗中選擇要投放的畫面...', true);
+                localStream = await navigator.mediaDevices.getDisplayMedia({
+                    video: { cursor: 'always' },
+                    audio: false
+                });
+
+                // 監聽使用者點擊瀏覽器原生的「停止分享」按鈕
+                localStream.getVideoTracks()[0].onended = () => {
+                    stopSenderCasting();
+                };
+
+                setSenderStatus('正在連線至教室大螢幕...', true);
+
+                if (peer) peer.destroy();
+                peer = new Peer({ debug: 1 });
+
+                peer.on('open', () => {
+                    const call = peer.call(PEER_PREFIX + targetCode, localStream);
+                    currentCall = call;
+
+                    if (!call) {
+                        setSenderStatus('無法建立連線，請確認代碼是否正確', false);
+                        showToast('找不到該房間代碼', 'error');
+                        return;
+                    }
+
+                    document.getElementById('btnStartShare').classList.add('hidden');
+                    document.getElementById('btnStopShare').classList.remove('hidden');
+                    setSenderStatus(`正在投影至房間 ${formatRoomCode(targetCode)}`, false);
+                    showToast('已開始無線投影！', 'success');
+
+                    call.on('close', () => {
+                        stopSenderCasting();
+                    });
+                });
+
+                peer.on('error', (err) => {
+                    console.error('發送端錯誤:', err);
+                    setSenderStatus('連線失敗或找不到大螢幕，請確認代碼是否正確', false);
+                    showToast('無法連線至大螢幕，請確認代碼與網路', 'error');
+                });
+
+            } catch (err) {
+                console.error('取得螢幕失敗:', err);
+                if (err.name === 'NotAllowedError') {
+                    setSenderStatus('您已取消螢幕分享授權', false);
+                } else {
+                    setSenderStatus('啟動螢幕分享時發生錯誤', false);
+                    showToast('無法啟動螢幕分享', 'error');
+                }
+            }
+        }
+
+        function stopSenderCasting() {
+            if (localStream) {
+                localStream.getTracks().forEach(track => track.stop());
+                localStream = null;
+            }
+            if (currentCall) {
+                currentCall.close();
+                currentCall = null;
+            }
+            if (peer) {
+                peer.destroy();
+                peer = null;
+            }
+            document.getElementById('btnStartShare').classList.remove('hidden');
+            document.getElementById('btnStopShare').classList.add('hidden');
+            document.getElementById('senderStatusBox').classList.add('hidden');
+            showToast('已停止螢幕投影', 'info');
+        }
+
+        // === 6. 單機模擬預覽模式 ===
+        async function startLocalPreviewMode() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+                showToast('您的裝置瀏覽器不支援螢幕擷取，無法啟動模擬預覽', 'error');
+                return;
+            }
+            try {
+                const stream = await navigator.mediaDevices.getDisplayMedia({
+                    video: { cursor: 'always' },
+                    audio: false
+                });
+                localStream = stream;
+                stream.getVideoTracks()[0].onended = () => {
+                    disconnectProjection();
+                };
+                showProjectionOverlay(stream, '單機模擬預覽模式');
+                showToast('已進入單機預覽！可測試下方畫筆、雷射筆與畫面凍結', 'success');
+            } catch (err) {
+                if (err.name !== 'NotAllowedError') {
+                    showToast('無法啟動模擬預覽', 'error');
+                }
+            }
+        }
+
+        // === 7. 投影畫面與教學工具控制 ===
+        function showProjectionOverlay(stream, label) {
+            const overlay = document.getElementById('projectionOverlay');
+            overlay.classList.remove('hidden');
+            document.getElementById('activeRoomLabel').textContent = label;
+            remoteVideo.srcObject = stream;
+            isFrozen = false;
+            freezeCanvas.classList.add('hidden');
+            document.getElementById('freezeBadge').classList.add('hidden');
+            resizeCanvas();
+            setTool('none');
+        }
+
+        function disconnectProjection() {
+            const overlay = document.getElementById('projectionOverlay');
+            overlay.classList.add('hidden');
+
+            if (remoteVideo.srcObject) {
+                remoteVideo.srcObject = null;
+            }
+            if (localStream) {
+                localStream.getTracks().forEach(track => track.stop());
+                localStream = null;
+            }
+            if (currentCall) {
+                currentCall.close();
+                currentCall = null;
+            }
+            clearAnnotations();
+            setTool('none');
+            isFrozen = false;
+
+            if (document.fullscreenElement) {
+                document.exitFullscreen().catch(() => {});
+            }
+
+            if (currentRole === 'receiver') {
+                updateReceiverStatus('等待老師連線中...', 'bg-emerald-400');
+            }
+        }
+
+        function toggleFreezeFrame() {
+            const freezeBadge = document.getElementById('freezeBadge');
+            const btnFreeze = document.getElementById('btnFreeze');
+            if (!isFrozen) {
+                // 將目前 video 畫面繪製到 freezeCanvas
+                freezeCanvas.width = remoteVideo.videoWidth || window.innerWidth;
+                freezeCanvas.height = remoteVideo.videoHeight || window.innerHeight;
+                const fctx = freezeCanvas.getContext('2d');
+                fctx.drawImage(remoteVideo, 0, 0, freezeCanvas.width, freezeCanvas.height);
+                freezeCanvas.classList.remove('hidden');
+                freezeBadge.classList.remove('hidden');
+                btnFreeze.classList.add('bg-amber-500', 'text-slate-950');
+                btnFreeze.classList.remove('text-slate-300');
+                isFrozen = true;
+                showToast('畫面已凍結，老師可自由切換視窗', 'warning');
+            } else {
+                freezeCanvas.classList.add('hidden');
+                freezeBadge.classList.add('hidden');
+                btnFreeze.classList.remove('bg-amber-500', 'text-slate-950');
+                btnFreeze.classList.add('text-slate-300');
+                isFrozen = false;
+                showToast('已恢復即時投影', 'info');
+            }
+        }
+
+        function toggleFullscreen() {
+            const el = document.getElementById('projectionOverlay');
+            if (!document.fullscreenElement) {
+                el.requestFullscreen().catch(() => showToast('此瀏覽器不支援全螢幕模式', 'warning'));
+            } else {
+                document.exitFullscreen().catch(() => {});
+            }
+        }
+
+        // === 8. 畫筆標註與雷射筆 Canvas 邏輯 ===
+        function resizeCanvas() {
+            annotationCanvas.width = window.innerWidth;
+            annotationCanvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+
+        function setTool(tool, color = '#ef4444') {
+            activeTool = tool;
+            penColor = color;
+
+            // 重置所有工具按鈕樣式
+            document.querySelectorAll('.tool-btn').forEach(btn => {
+                btn.classList.remove('bg-sky-600', 'bg-slate-700', 'ring-2', 'ring-white', 'text-white');
+                btn.classList.add('text-slate-300');
+            });
+
+            laserPointer.style.display = 'none';
+
+            if (tool === 'none') {
+                annotationCanvas.classList.add('pointer-events-none');
+                annotationCanvas.style.cursor = 'default';
+                document.getElementById('toolBtn-none').classList.add('bg-sky-600', 'text-white');
+            } else if (tool === 'laser') {
+                annotationCanvas.classList.remove('pointer-events-none');
+                annotationCanvas.style.cursor = 'none';
+                document.getElementById('toolBtn-laser').classList.add('bg-slate-700', 'ring-2', 'ring-rose-400', 'text-white');
+            } else if (tool === 'pen') {
+                annotationCanvas.classList.remove('pointer-events-none');
+                annotationCanvas.style.cursor = 'crosshair';
+                const idMap = { '#ef4444': 'toolBtn-red', '#3b82f6': 'toolBtn-blue', '#facc15': 'toolBtn-yellow' };
+                const activeBtn = document.getElementById(idMap[color]);
+                if (activeBtn) activeBtn.classList.add('bg-slate-700', 'ring-2', 'ring-white');
+            } else if (tool === 'eraser') {
+                annotationCanvas.classList.remove('pointer-events-none');
+                annotationCanvas.style.cursor = 'cell';
+                document.getElementById('toolBtn-eraser').classList.add('bg-slate-700', 'ring-2', 'ring-white', 'text-white');
+            }
+        }
+
+        function clearAnnotations() {
+            actx.clearRect(0, 0, annotationCanvas.width, annotationCanvas.height);
+        }
+
+        function getPointerPos(e) {
+            if (e.touches && e.touches.length > 0) {
+                return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+            }
+            return { x: e.clientX, y: e.clientY };
+        }
+
+        function startDraw(e) {
+            const pos = getPointerPos(e);
+            if (activeTool === 'laser') {
+                laserPointer.style.display = 'block';
+                laserPointer.style.left = `${pos.x}px`;
+                laserPointer.style.top = `${pos.y}px`;
+                return;
+            }
+            if (activeTool === 'pen' || activeTool === 'eraser') {
+                isDrawing = true;
+                lastX = pos.x;
+                lastY = pos.y;
+            }
+        }
+
+        function moveDraw(e) {
+            const pos = getPointerPos(e);
+            if (activeTool === 'laser') {
+                laserPointer.style.display = 'block';
+                laserPointer.style.left = `${pos.x}px`;
+                laserPointer.style.top = `${pos.y}px`;
+                return;
+            }
+            if (!isDrawing) return;
+
+            actx.beginPath();
+            actx.moveTo(lastX, lastY);
+            actx.lineTo(pos.x, pos.y);
+            actx.lineCap = 'round';
+            actx.lineJoin = 'round';
+
+            if (activeTool === 'eraser') {
+                actx.globalCompositeOperation = 'destination-out';
+                actx.lineWidth = 28;
+            } else {
+                actx.globalCompositeOperation = 'source-over';
+                actx.strokeStyle = penColor;
+                actx.lineWidth = penColor === '#facc15' ? 6 : 4;
+            }
+            actx.stroke();
+            lastX = pos.x;
+            lastY = pos.y;
+        }
+
+        function endDraw() {
+            isDrawing = false;
+            if (activeTool === 'laser') {
+                // 滑鼠移開時隱藏雷射筆
+            }
+        }
+
+        annotationCanvas.addEventListener('mousedown', startDraw);
+        annotationCanvas.addEventListener('mousemove', moveDraw);
+        window.addEventListener('mouseup', endDraw);
+        annotationCanvas.addEventListener('touchstart', (e) => { e.preventDefault(); startDraw(e); }, { passive: false });
+        annotationCanvas.addEventListener('touchmove', (e) => { e.preventDefault(); moveDraw(e); }, { passive: false });
+        annotationCanvas.addEventListener('touchend', endDraw);
+
+        // === 9. 頁面載入初始化：檢查網址參數 ?room=XXXXXX ===
+        window.addEventListener('DOMContentLoaded', () => {
+            const params = new URLSearchParams(window.location.search);
+            const urlRoom = params.get('room');
+            if (urlRoom && /^\d{6}$/.test(urlRoom)) {
+                document.getElementById('inputRoomCode').value = urlRoom;
+                switchRole('sender');
+                showToast(`已自動帶入房間代碼 ${formatRoomCode(urlRoom)}`, 'info');
+            } else {
+                switchRole('receiver');
+            }
+        });
+    </script>
+</body>
+</html>
